@@ -1,3 +1,4 @@
+import json
 import logging
 from typing import IO, Dict, List, Optional, Set, Tuple
 
@@ -11,6 +12,7 @@ from ...schema.protobuf.et_def_pb2 import (
     COMM_SEND_NODE,
     COMP_NODE,
     METADATA_NODE,
+    REDUCE,
     REDUCE_SCATTER,
     GlobalMetadata,
     NodeType,
@@ -54,6 +56,7 @@ class PyTorchConverter:
 
         protobuf_node_map = {}
         self.convert_json_to_protobuf_nodes(json_node_map, protobuf_node_map)
+        self.add_point_to_point_info(json_node_map, protobuf_node_map)
         root_node_list = [node for node in protobuf_node_map.values() if self.is_root_node(node.name)]
         if not root_node_list:
             logging.warning(
@@ -281,6 +284,130 @@ class PyTorchConverter:
 
         return protobuf_node
 
+    def read_process_groups(self, json_node_map: Dict[int, ConverterNode]) -> Dict[str, List[int]]:
+        """
+        Return the global ranks of every process group, by process group name.
+
+        They come from the "## process_group:init ##" nodes, whose single input value is a JSON list of groups. An
+        empty rank list means the group contains every rank, so it is left empty here.
+
+        Args:
+            json_node_map (Dict[int, ConverterNode]): The trace's nodes by id.
+
+        Returns:
+            Dict[str, List[int]]: Global ranks of each group, in group order.
+        """
+        groups: Dict[str, List[int]] = {}
+        for json_node in json_node_map.values():
+            if not json_node.is_metadata_op():
+                continue
+            for value in json_node.inputs["values"]:
+                try:
+                    entries = json.loads(value) if isinstance(value, str) else value
+                except json.JSONDecodeError:
+                    continue
+                for entry in entries if isinstance(entries, list) else []:
+                    if isinstance(entry, dict) and "pg_name" in entry:
+                        groups[str(entry["pg_name"])] = list(entry.get("ranks") or [])
+        return groups
+
+    def get_point_to_point_op(
+        self, json_node: ConverterNode, process_groups: Dict[str, List[int]]
+    ) -> Optional[Tuple[str, int]]:
+        """
+        Return ("send" or "recv", global rank of the peer) if the node records a point-to-point operation.
+
+        A record_param_comms node lists, in order: the tensors, a sequence number, the process group (name,
+        description), a rank, the operation name, two split lists, and the group's first global rank, rank stride and
+        size. For send and recv the rank is the peer, numbered within the group.
+
+        Args:
+            json_node (ConverterNode): The node to look at.
+            process_groups (Dict[str, List[int]]): Global ranks of each process group.
+
+        Returns:
+            Optional[Tuple[str, int]]: The operation and the peer, or None for any other node.
+        """
+        if not json_node.is_record_param_comms_op():
+            return None
+        values = json_node.inputs["values"]
+        if len(values) < 5 or values[4] not in ("send", "recv") or not isinstance(values[3], int):
+            return None
+        peer_in_group = values[3]
+        ranks = process_groups.get(json_node.pg_name, [])
+        if peer_in_group < len(ranks):
+            return values[4], ranks[peer_in_group]
+        if len(values) >= 9 and isinstance(values[7], int) and isinstance(values[8], int) and values[7] >= 0:
+            return values[4], values[7] + values[8] * peer_in_group
+        # A group without a rank list contains every rank, so its numbering is the global one.
+        return values[4], peer_in_group
+
+    def add_point_to_point_info(
+        self, json_node_map: Dict[int, ConverterNode], protobuf_node_map: Dict[int, ChakraNode]
+    ) -> None:
+        """
+        Give every send and recv exactly one communication node that a simulator can pair with its peer.
+
+        The node gets the peer (comm_dst on a send, comm_src on a recv; the other end is the rank that owns the trace)
+        and a comm_tag. The tag counts the messages of one direction between two ranks, so the k-th send from A to B
+        and the k-th recv on B from A carry the same tag.
+
+        The device trace does not have a kernel for every send and recv: NCCL launches one SendRecv kernel for the
+        point-to-point operations it batches. An operation with a kernel uses that node; an operation without one
+        gets a new, zero-duration node that depends on its record_param_comms node.
+
+        Args:
+            json_node_map (Dict[int, ConverterNode]): The trace's nodes by id.
+            protobuf_node_map (Dict[int, ChakraNode]): The converted nodes; new nodes are added to it.
+        """
+        process_groups = self.read_process_groups(json_node_map)
+        next_tag: Dict[Tuple[str, int], int] = {}
+        next_id = max(protobuf_node_map, default=0) + 1
+        added = 0
+        for node_id in sorted(json_node_map):
+            json_node = json_node_map[node_id]
+            operation = self.get_point_to_point_op(json_node, process_groups)
+            if operation is None:
+                continue
+            kind, peer = operation
+            node_type = COMM_SEND_NODE if kind == "send" else COMM_RECV_NODE
+            tag = next_tag.get((kind, peer), 0)
+            next_tag[(kind, peer)] = tag + 1
+
+            kernels = [
+                protobuf_node_map[child.id]
+                for child in json_node.gpu_children
+                if child.id in protobuf_node_map and protobuf_node_map[child.id].type == node_type
+            ]
+            if kernels:
+                comm_node = kernels[0]
+                for extra in kernels[1:]:
+                    # One message per operation: further kernels only replay their duration.
+                    extra.type = COMP_NODE
+            else:
+                comm_node = ChakraNode(id=next_id, name=f"nccl:{kind}", type=node_type)
+                next_id += 1
+                added += 1
+                if json_node.id in protobuf_node_map:
+                    comm_node.ctrl_deps.append(json_node.id)
+                    comm_node.data_deps.append(json_node.id)
+                comm_node.attr.extend(
+                    [
+                        ChakraAttr(name="is_cpu_op", bool_val=False),
+                        ChakraAttr(name="comm_size", int64_val=json_node.comm_size),
+                        *([ChakraAttr(name="pg_name", string_val=json_node.pg_name)] if json_node.pg_name else []),
+                    ]
+                )
+                protobuf_node_map[comm_node.id] = comm_node
+            comm_node.attr.extend(
+                [
+                    ChakraAttr(name="comm_dst" if kind == "send" else "comm_src", uint32_val=peer),
+                    ChakraAttr(name="comm_tag", uint32_val=tag),
+                ]
+            )
+        if added:
+            logging.debug(f"Added {added} send/recv nodes for operations without a kernel in the device trace.")
+
     def get_protobuf_node_type_from_json_node(
         self, json_node_map: Dict[int, ConverterNode], json_node: ConverterNode
     ) -> NodeType:
@@ -338,7 +465,9 @@ class PyTorchConverter:
             "allgather": ALL_GATHER,
             "reducescatter": REDUCE_SCATTER,
             "broadcast": BROADCAST,
-            # Additional cases can be added here
+            # ncclDevKernel_Reduce_*: NCCL runs a reduce_scatter over unequal chunk sizes as one Reduce per rank.
+            # Keep this after "allreduce" and "reducescatter", which also contain "reduce".
+            "reduce": REDUCE,
         }
         normalized_name = name.replace("_", "").replace("-", "").lower()
         for key in comm_type_mapping:
@@ -414,8 +543,7 @@ class PyTorchConverter:
                     if dep_id not in current_node.data_deps:
                         current_node.data_deps.append(dep_id)
                         logging.debug(
-                            f"CPU Node ID {current_node.id} now has an inter-thread data dependency on Node ID "
-                            f"{dep_id}"
+                            f"CPU Node ID {current_node.id} now has an inter-thread data dependency on Node ID {dep_id}"
                         )
                 if last_visited_non_gpu and last_visited_non_gpu.id not in current_node.data_deps:
                     current_node.data_deps.append(last_visited_non_gpu.id)
@@ -435,8 +563,7 @@ class PyTorchConverter:
                         if prior_node is not None and prior_node.start_time_micros < current_node.start_time_micros:
                             current_node.data_deps.append(sync_dep)
                             logging.debug(
-                                f"Node ID {current_node.id} now has an synchonization dependency on Node ID "
-                                f"{sync_dep}"
+                                f"Node ID {current_node.id} now has an synchonization dependency on Node ID {sync_dep}"
                             )
             # Add children to the stack
             children_chakra_ids = [child.id for child in json_node.children]
@@ -468,6 +595,17 @@ class PyTorchConverter:
         ]
         for node_id in dangling_nodes:
             del protobuf_node_map[node_id]
+
+        # A removed node can still be the ctrl_deps parent of a node that stays (the process root of a thread root,
+        # for example). ASTRA-sim's feeder resolves ctrl_deps as dependencies and rejects a trace that references a
+        # node it does not contain, so drop those references together with the nodes.
+        if dangling_nodes:
+            removed = set(dangling_nodes)
+            for node in protobuf_node_map.values():
+                if any(dep in removed for dep in node.ctrl_deps):
+                    kept = [dep for dep in node.ctrl_deps if dep not in removed]
+                    del node.ctrl_deps[:]
+                    node.ctrl_deps.extend(kept)
 
         if dangling_nodes:
             logging.debug(f"Identified and removed {len(dangling_nodes)} dangling nodes:")
@@ -721,6 +859,10 @@ class PyTorchConverter:
                     child_node = protobuf_node_map[child_id]
                     child_node.data_deps.remove(node_id)
                     if not child_node.data_deps:
+                        if child_id not in json_node_map:
+                            # A send/recv node added for an operation without a kernel: it has no duration and
+                            # nothing depends on it.
+                            continue
                         if not json_node_map[child_id].is_gpu_op():
                             ready_cpu_nodes.append((child_id, child_node))
                         else:

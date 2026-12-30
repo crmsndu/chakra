@@ -10,9 +10,11 @@ from chakra.schema.protobuf.et_def_pb2 import (
     ALL_TO_ALL,
     BROADCAST,
     COMM_COLL_NODE,
+    COMM_RECV_NODE,
     COMM_SEND_NODE,
     COMP_NODE,
     METADATA_NODE,
+    REDUCE,
     REDUCE_SCATTER,
 )
 from chakra.schema.protobuf.et_def_pb2 import Node as ChakraNode
@@ -172,6 +174,9 @@ def test_get_protobuf_node_type_from_json_node(pytorch_node_data: Dict, expected
         ("allgather", ALL_GATHER),
         ("reducescatter", REDUCE_SCATTER),
         ("broadcast", BROADCAST),
+        ("ncclDevKernel_Reduce_Sum_bf16_RING_LL(ncclDevComm*, unsigned long, ncclWork*)", REDUCE),
+        ("ncclDevKernel_ReduceScatter_Sum_bf16_RING_LL(ncclDevComm*, unsigned long, ncclWork*)", REDUCE_SCATTER),
+        ("ncclDevKernel_AllReduce_Sum_f32_RING_LL(ncclDevComm*, unsigned long, ncclWork*)", ALL_REDUCE),
     ],
 )
 def test_get_collective_comm_type(name: str, expected_comm_type: int) -> None:
@@ -266,3 +271,123 @@ def test_sendrecv_kernel_gets_the_process_group_of_its_record_param_comms_parent
     assert kernel.type == COMM_SEND_NODE
     assert [a.string_val for a in kernel.attr if a.name == "pg_name"] == ["5"]
     assert trace.nodes[5].pg_name == ""  # the parsed value is never overwritten
+
+
+def test_remove_dangling_nodes_drops_ctrl_deps_on_removed_nodes() -> None:
+    converter = PyTorchConverter()
+    process_root = ChakraNode(id=1, name="process")
+    thread_root = ChakraNode(id=2, name="thread", ctrl_deps=[1])
+    child = ChakraNode(id=3, name="op", ctrl_deps=[2], data_deps=[2])
+    node_map = converter.remove_dangling_nodes({1: process_root, 2: thread_root, 3: child})
+
+    assert sorted(node_map) == [2, 3]
+    assert list(node_map[2].ctrl_deps) == []
+    assert list(node_map[3].ctrl_deps) == [2]
+
+
+@pytest.mark.parametrize(
+    "value, expected_bytes",
+    [
+        ([1, 2, 0, 100, 4, "cuda:0"], 400),
+        ([[1, 2, 0, 100, 4, "cuda:0"], [3, 2, 400, 50, 4, "cuda:0"]], 600),
+        ([[[1, 2, 0, 100, 2, "cuda:0"], [3, 2, 200, 50, 2, "cuda:0"]]], 300),
+        ([], 0),
+    ],
+)
+def test_tensor_bytes_handles_nested_tensor_lists(value, expected_bytes: int) -> None:
+    assert ConverterNode._tensor_bytes(value) == expected_bytes
+
+
+def _record_param_comms(make_node, node_id: int, parent: int, op: str, peer_in_group: int, pg: str, group=(0, 4, 2)):
+    node = make_node(node_id, "record_param_comms", parent)
+    start, stride, size = group
+    node["inputs"] = {
+        "values": [
+            [[10, 11, 0, 1000, 2, "cuda:0"]], [node_id, True], [pg, "PP"], peer_in_group, op, [], [],
+            start, stride, size,
+        ],
+        "shapes": [[[1000]], [[], []], [[], []], [], [], [], [], [], [], []],
+        "types": ["GenericList[Tensor(c10::BFloat16)]", "Tuple[Int,Bool]", "Tuple[String,String]", "Int", "String",
+                  "GenericList[]", "GenericList[]", "Int", "Int", "Int"],
+        "strides": [[[1]], [[], []], [[], []], [], [], [], [], [], [], []],
+    }  # fmt: skip
+    node["attrs"].append({"name": "pg_name", "type": "string", "value": pg})
+    return node
+
+
+def _point_to_point_trace(make_trace_data, make_node, with_metadata: bool = True):
+    kernel = "ncclDevKernel_SendRecv(ncclDevComm*, unsigned long, ncclWork*)"
+    nodes = [
+        make_node(1, "[pytorch|profiler|execution_trace|process]", 1),
+        make_node(2, "[pytorch|profiler|execution_trace|thread]", 1),
+        # first send to the peer: has a kernel
+        make_node(4, "c10d::send", 2),
+        _record_param_comms(make_node, 5, 4, "send", 1, "31"),
+        make_node(6, kernel, 5, cat="kernel"),
+        # second send to the same peer: NCCL batched it, so no kernel of its own
+        make_node(7, "c10d::send", 2),
+        _record_param_comms(make_node, 8, 7, "send", 1, "31"),
+        # recv from the peer: has a kernel
+        make_node(9, "c10d::recv_", 2),
+        _record_param_comms(make_node, 10, 9, "recv", 1, "31"),
+        make_node(11, kernel, 10, cat="kernel"),
+        # a collective is left alone
+        make_node(12, "c10d::allreduce_", 2),
+        _record_param_comms(make_node, 13, 12, "allreduce", 0, "31"),
+    ]
+    if with_metadata:
+        metadata = make_node(3, "## process_group:init ##", 2)
+        metadata["inputs"] = {
+            "values": [json.dumps([{"pg_name": "0", "ranks": []}, {"pg_name": "31", "ranks": [0, 6]}])],
+            "shapes": [[]],
+            "types": ["String"],
+            "strides": [[]],
+        }
+        nodes.insert(2, metadata)
+    return make_trace_data(nodes=nodes)
+
+
+def _convert_point_to_point(data) -> Dict[int, ChakraNode]:
+    converter = PyTorchConverter()
+    trace = HostTrace(data, node_class=ConverterNode)
+    converter.register_converter_links(trace.nodes)
+    protobuf_nodes: Dict[int, ChakraNode] = {}
+    converter.convert_json_to_protobuf_nodes(trace.nodes, protobuf_nodes)
+    converter.add_point_to_point_info(trace.nodes, protobuf_nodes)
+    return protobuf_nodes
+
+
+def _attrs(node: ChakraNode) -> Dict[str, object]:
+    return {a.name: getattr(a, a.WhichOneof("value")) for a in node.attr}
+
+
+def test_every_send_and_recv_gets_one_node_with_peer_and_tag(make_trace_data, make_node) -> None:
+    nodes = _convert_point_to_point(_point_to_point_trace(make_trace_data, make_node))
+    sends = sorted((n for n in nodes.values() if n.type == COMM_SEND_NODE), key=lambda n: n.id)
+    recvs = [n for n in nodes.values() if n.type == COMM_RECV_NODE]
+    assert [n.id for n in sends] == [6, 14]  # the kernel, and a new node for the send without one
+    assert [n.id for n in recvs] == [11]
+
+    # the peer is rank 1 of group 31, which is global rank 6
+    assert [(_attrs(n)["comm_dst"], _attrs(n)["comm_tag"]) for n in sends] == [(6, 0), (6, 1)]
+    assert (_attrs(recvs[0])["comm_src"], _attrs(recvs[0])["comm_tag"]) == (6, 0)
+    assert "comm_src" not in _attrs(sends[0]) and "comm_dst" not in _attrs(recvs[0])
+
+    added = nodes[14]
+    assert list(added.data_deps) == [8] and list(added.ctrl_deps) == [8]
+    assert added.duration_micros == 0
+    assert _attrs(added)["comm_size"] == 2000 and _attrs(added)["pg_name"] == "31"
+    assert _attrs(added)["is_cpu_op"] is False
+
+
+def test_peer_rank_falls_back_to_the_recorded_group_stride(make_trace_data, make_node) -> None:
+    # no process_group:init node: the peer comes from the group's first rank (0) and stride (4)
+    nodes = _convert_point_to_point(_point_to_point_trace(make_trace_data, make_node, with_metadata=False))
+    assert _attrs(nodes[6])["comm_dst"] == 4
+
+
+def test_point_to_point_trace_converts_end_to_end(make_trace_data, make_node, tmp_path) -> None:
+    source = tmp_path / "host.json"
+    source.write_text(json.dumps(_point_to_point_trace(make_trace_data, make_node)))
+    PyTorchConverter().convert(str(source), str(tmp_path / "out.et"), True)
+    assert (tmp_path / "out.et").stat().st_size > 0

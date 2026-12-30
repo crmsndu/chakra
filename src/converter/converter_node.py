@@ -87,13 +87,20 @@ class ConverterNode(HostNode):
         comm_size = 0
         for input_value, input_type in zip(self.inputs["values"], self.inputs["types"], strict=False):
             if "Tensor" in input_type:
-                if input_type.startswith("GenericList[Tensor"):
-                    for inner_value in input_value:
-                        tensor = HostTensor(inner_value)
-                        input_size = tensor.num_elem * tensor.elem_bytes
-                        comm_size += input_size
-                else:
-                    tensor = HostTensor(input_value)
-                    input_size = tensor.num_elem * tensor.elem_bytes
-                    comm_size += input_size
+                comm_size += self._tensor_bytes(input_value)
         return comm_size
+
+    @staticmethod
+    def _tensor_bytes(value: Any) -> int:
+        """
+        Sum the sizes of every tensor in a tensor input, a list of tensors, or a list of such lists.
+
+        A tensor is recorded as a flat list of scalars; reduce_scatter over unequal chunks, for example, records
+        GenericList[GenericList[Tensor, ...]].
+        """
+        if not isinstance(value, list) or not value:
+            return 0
+        if any(isinstance(item, list) for item in value):
+            return sum(ConverterNode._tensor_bytes(item) for item in value)
+        tensor = HostTensor(value)
+        return tensor.num_elem * tensor.elem_bytes
